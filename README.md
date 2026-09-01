@@ -1,117 +1,171 @@
 # Adaptive Persona Engine
 
-End-to-end system covering persona drift detection, offline intent classification, RAG conflict resolution, and sync architecture design.
+**Three things a long-running chat assistant needs and usually skips: noticing that the user's tone has changed, classifying intent without an API call, and deciding which source wins when two retrieved documents contradict each other.**
 
-## Live Demo
+<!-- SCREENSHOT: the Streamlit dashboard showing the tone timeline.
+     Replace with: ![tone timeline](docs/screenshot-timeline.png) -->
+> 📸 *Screenshot placeholder — Streamlit tone timeline with per-day sentiment/formality/curiosity/frustration/playfulness scores.*
 
-> Deploy to Streamlit Community Cloud by connecting this repo and setting the main file to `app.py`.
+> **No hosted demo.** Runs locally with Streamlit — setup below, verified in a clean venv. (An earlier version of this README had a "Live Demo" heading with deploy instructions underneath instead of a link; there is no deployment.)
 
-## Quick Start
+---
+
+## The problem
+
+An assistant that holds a long relationship with someone accumulates three failure modes that a single-turn chatbot never hits:
+
+1. **Persona drift.** The user who was curious and playful in week one is terse and frustrated in week six. An assistant that keeps the week-one tone reads as oblivious.
+2. **Intent classification cost.** Routing every message through an LLM to ask "is this a reminder or a vent?" is slow and expensive for something a linear model can do in microseconds.
+3. **Contradictory retrieval.** Retrieval returns two documents, one from March and one from October, that say different things. Ranking by similarity alone will happily hand the model the stale one.
+
+This repo builds a deliberate, dependency-light answer to each — all three offline, no API calls anywhere.
+
+## What it does
+
+- **Tracks five tone dimensions per day** — sentiment, formality, curiosity, frustration, playfulness — and renders a day-by-day timeline rather than one aggregate score.
+- **Classifies intent offline** into `reminder` / `emotional-support` / `action-item` / `small-talk` / `unknown` with a TF-IDF + logistic-regression pipeline, in microseconds and with no network call.
+- **Resolves conflicting retrieved chunks** using recency-weighted scoring — exponential decay by day — so a newer source outranks an older one at equal similarity.
+- **Implements TF-IDF and cosine similarity from scratch** in `rag_resolver.py`, without scikit-learn, to keep the resolution path transparent.
+- **Ships a written system design** ([`docs/system_design.md`](docs/system_design.md)) covering the sync architecture.
+
+## Results
+
+Measured by running `intent_classifier.train_and_save()` in a clean venv on Python 3.11.0. **These numbers are weak and reported as-is** — the repo previously contained only a self-assessed scorecard.
+
+| Measured | Value |
+|---|---|
+| Training examples | **90 total** — 20 each for reminder / emotional-support / action-item / small-talk, **10** for unknown |
+| Test split | 18 examples (20%, stratified, `random_state=42`) |
+| **Accuracy** | **0.67** |
+| Macro F1 | **0.57** |
+| Weighted F1 | 0.63 |
+| `unknown` class | **precision 0.00, recall 0.00, F1 0.00** |
+| Best class | `emotional-support` — precision 1.00, recall 0.75, F1 0.86 |
+| Model artifact | 50.9 KB pickle |
+| Pipeline | TF-IDF (1–2 grams, 5,000 features, sublinear) → LogisticRegression (C=5.0, `class_weight="balanced"`) |
+| Tone dimensions | 5, computed per day |
+| Source size | 1,352 lines Python |
+
+**The `unknown` class does not work.** It has 10 training examples and 2 test examples, and the model never predicts it correctly — F1 is exactly 0.00. `self_evaluation.md` describes this as *"unknown recall is intentionally conservative"* and scores classification 4/5. The measured result is that the class is non-functional, which is a different statement and the more useful one.
+
+Spot checks on unseen inputs, showing the real failure pattern:
+
+| Input | Predicted | Confidence | Correct? |
+|---|---|---|---|
+| `remind me to call mom tomorrow` | `reminder` | 0.760 | ✅ |
+| `I feel awful today` | `small-talk` | 0.323 | ❌ should be `emotional-support` |
+| `ship the invoice by 5pm` | `reminder` | 0.356 | ❌ should be `action-item` |
+| `lol nice weather` | `small-talk` | 0.442 | ✅ |
+| `asdf qwerty zxcv` | `small-talk` | 0.228 | ❌ should be `unknown` |
+
+Note that the wrong answers carry low confidence (0.23–0.36) while the right one is 0.76 — so the confidence score is informative even where the label isn't. A calibrated threshold that routes anything under ~0.5 to `unknown` would likely fix the `unknown` class outright, which is the cheapest available improvement.
+
+- **[TODO] Expand the training set.** 90 examples cannot support five classes. *To measure:* grow to ≥100 per class and re-report accuracy and macro F1; state the delta.
+- **[TODO] Add a confidence-threshold fallback to `unknown`** and report accuracy before and after. Sweep the threshold from 0.3 to 0.7.
+- **[TODO] Cross-validate.** An 18-example test set gives an accuracy figure with error bars wide enough to be nearly uninformative. Use `StratifiedKFold` and report mean ± std.
+- **[TODO] The drift detector is entirely unvalidated.** *To measure:* synthesise conversation sets with a known tone shift injected at a known day, then report whether the timeline's five scores move in the expected direction at the expected point.
+- **[TODO] The RAG resolver is unvalidated.** *To measure:* build a small set of deliberately contradictory chunk pairs with a known correct winner, and report how often recency-weighting picks it.
+
+## Design decisions and tradeoffs
+
+**Logistic regression, not an LLM, for intent.** Classification runs in microseconds with no key and no network, and the confidence score is a real probability rather than a model's self-report. The cost is visible in the numbers above: a linear model over 90 examples generalises poorly, and an LLM would beat 0.67 accuracy without any training data at all. The tradeoff is defensible for latency and cost; it is not defensible as an accuracy claim, which is why the accuracy is printed above rather than described.
+
+**`class_weight="balanced"` because `unknown` has half the examples.** It corrects the loss weighting but cannot manufacture signal from 10 examples, and the 0.00 F1 shows the limit of that.
+
+**Five separate tone scores, not one sentiment number.** A single sentiment score can't distinguish "frustrated but engaged" from "content but disengaged", which are opposite situations for an assistant. Five dimensions cost five times the computation — irrelevant here, since all five are lexicon-based counts — and give a far more actionable signal.
+
+**Per-day granularity rather than per-message or overall.** Per-message is too noisy to act on; overall hides exactly the drift the module exists to detect. A day is the natural unit for conversational tone.
+
+**TF-IDF hand-implemented in the RAG resolver.** `rag_resolver.py` builds `tf`, `idf`, vectors, and cosine similarity from scratch rather than importing scikit-learn — the conflict-resolution path stays inspectable end to end, and the module has no heavy dependency. The cost is duplicated logic (the intent classifier uses scikit-learn's TF-IDF) and a hand-rolled implementation with no test coverage.
+
+**Recency as exponential decay, not a hard cutoff.** A cutoff discards older context entirely; decay lets a much more similar old document still win over a marginally relevant new one. The decay constant is a tuning knob that has not been tuned.
+
+## Architecture
+
+```
+  conversation messages  (data/persona_sample.json)
+             |
+             +---------------------+---------------------+
+             |                     |                     |
+             v                     v                     v
+  modules/drift_detector  modules/intent_          modules/rag_resolver
+  lexicon-based scores    classifier               hand-rolled TF-IDF
+                          TF-IDF (sklearn)         + cosine similarity
+  per day:                    |                          |
+    sentiment                 v                          v
+    formality           LogisticRegression         recency-weighted
+    curiosity           C=5.0, balanced            exponential decay
+    frustration         90 training examples       by day number
+    playfulness               |                          |
+             |                v                          v
+             |          intent + confidence     conflicting chunks
+             |          + latency               ranked, newest favoured
+             |          model_store/
+             |          intent_model.pkl (50.9 KB)
+             |                |                          |
+             +----------------+--------------------------+
+                              |
+                              v
+                     app.py  (Streamlit)
+                     tone timeline + classifier demo + resolver demo
+
+  No network calls anywhere. Everything above runs offline.
+```
+
+## Stack
+
+Python · scikit-learn (TF-IDF + LogisticRegression) · pandas · NumPy · Plotly · Streamlit — no LLM, no API key, no network
+
+## Running locally
+
+Verified from a clean venv on Python 3.11.0 (scikit-learn 1.9.0):
 
 ```bash
+git clone https://github.com/aqsa-svg/persona-engine.git
+cd persona-engine
+
+py -3.11 -m venv .venv
+.venv/Scripts/activate          # Windows;  source .venv/bin/activate on macOS/Linux
 pip install -r requirements.txt
-# Train the intent classifier (one-time, ~2 seconds)
-python modules/intent_classifier.py
-# Launch the Streamlit demo
-streamlit run app.py
+
+streamlit run app.py            # http://localhost:8501
 ```
 
-## Project Structure
+To retrain the classifier and print the classification report reproduced above:
 
-```
-persona-engine/
-├── app.py                          # Streamlit demo (all 4 parts)
-├── data/
-│   └── persona_sample.json         # 7-day synthetic persona data
-├── modules/
-│   ├── drift_detector.py           # Part 1: Tone/mood drift analysis
-│   ├── intent_classifier.py        # Part 2: Offline TF-IDF + LR classifier
-│   ├── rag_resolver.py             # Part 3: Conflict-aware RAG retrieval
-│   └── model_store/
-│       └── intent_model.pkl        # Saved classifier (~30 KB)
-├── docs/
-│   └── system_design.md            # Part 4: Sync architecture design
-├── self_evaluation.md
-├── requirements.txt
-└── README.md
+```bash
+PYTHONIOENCODING=utf-8 python -c "import sys; sys.path.insert(0,'modules'); \
+  import intent_classifier as ic; ic.train_and_save()"
 ```
 
-## Part 1 — Adaptive Persona Drift Detector
+The model trains on first use if `modules/model_store/intent_model.pkl` is absent, so there's no separate setup step.
 
-Tracks 5 tone dimensions per day across a 7-day conversation window:
+## Known limitations
 
-- **Sentiment** (positive/negative valence)
-- **Formality** (formal vs. casual language)
-- **Curiosity** (question density, wonder-markers)
-- **Frustration** (negative affect markers)
-- **Playfulness** (humour, emojis, casual energy)
+- **Intent accuracy is 0.67 with a non-functional `unknown` class.** See Results. This is the headline weakness and the first thing to fix.
+- **90 training examples for 5 classes.** Everything about the classifier's performance follows from this.
+- **The 18-example test set makes every metric noisy.** No cross-validation, no confidence intervals.
+- **The drift detector has never been validated.** Five plausible lexicon-based scores are computed; whether they actually track tone shift is unmeasured.
+- **The RAG resolver has never been validated**, and its decay constant is untuned.
+- **Tone scoring is lexicon-based**, so it misses sarcasm, negation, and anything outside the word lists.
+- **`self_evaluation.md` is self-scored**, not externally measured. Where it disagrees with the Results table above, trust the table.
+- **`docs/system_design.md` describes a sync architecture that isn't implemented** — it's a design document, not a description of shipped code.
+- **No automated tests.** One test-adjacent file exists; there's no suite.
+- **Sample data only.** `data/persona_sample.json` is synthetic; nothing here has been run against real conversation history.
 
-Drift is flagged when consecutive-day deltas exceed thresholds. Triggers are identified by correlating drift days with entities (people, topics) mentioned that day.
+## Project layout
 
-**Example output:**
 ```
-Day 1 (2026-05-01): CURIOUS & FORMAL
-Day 4 (2026-05-04): CASUAL & FRUSTRATED  *** DRIFT DETECTED ***
-  Trigger: sister health crisis mentioned; conflict with Mark
-Day 7 (2026-05-07): PLAYFUL              *** DRIFT DETECTED ***
-  Trigger: sister recovery; mood lifted
+app.py                          Streamlit dashboard (timeline + both demos)
+modules/drift_detector.py       five per-day tone scores, lexicon-based
+modules/intent_classifier.py    TF-IDF + LogisticRegression, 90 examples
+modules/rag_resolver.py         hand-rolled TF-IDF + recency-weighted resolution
+modules/model_store/            trained pickle (created on first run)
+data/persona_sample.json        synthetic sample conversations
+docs/system_design.md           sync architecture design (not implemented)
+self_evaluation.md              author's self-scored rubric
 ```
 
-## Part 2 — Offline Intent Classifier
+---
 
-| Property | Value |
-|----------|-------|
-| Algorithm | TF-IDF (bigrams) + Logistic Regression |
-| Model size | ~30–60 KB |
-| Inference time | 0.5–3 ms on CPU |
-| Classes | reminder · emotional-support · action-item · small-talk · unknown |
-| External API calls | None |
-
-The model is trained on 100+ labelled examples and saved as a pickle. It loads in <100ms and classifies in <5ms.
-
-## Part 3 — Conflict Resolution in RAG
-
-Given a query like *"Did I mention anything about my sister?"*, the resolver:
-
-1. **Retrieves** all relevant chunks using TF-IDF cosine similarity
-2. **Ranks** by composite score: `0.6 × recency + 0.25 × semantic + 0.15 × |emotional_valence|`
-3. **Detects contradictions** when same-topic chunks have emotional valence delta ≥ 0.8
-4. **Merges** into a coherent chronological narrative, flagging contradictions and surfacing the most recent context as the authoritative answer
-
-The "sister" query finds 5 chunks spanning Days 3–7 with valences ranging from −0.9 to +0.9, correctly flagging the contradiction and resolving it in favour of the most recent (positive) context.
-
-## Part 4 — System Design
-
-See [docs/system_design.md](docs/system_design.md) for the full design including:
-
-- On-device storage (SQLite + pickle)
-- What syncs vs. stays local
-- Conflict resolution strategy (LWW, append-only, versioned models)
-- ASCII architecture diagram
-- Trade-off analysis
-
-## Tech Stack
-
-| Component | Technology | Why |
-|-----------|-----------|-----|
-| Drift scoring | Custom lexicon + Python | Zero deps, fully interpretable |
-| Intent classifier | scikit-learn TF-IDF + LR | <1 MB, <5 ms, offline |
-| RAG retrieval | Custom TF-IDF cosine sim | No embedding model needed |
-| Demo UI | Streamlit | Fast to build, easy to deploy |
-| Visualisation | Plotly | Interactive charts |
-| Storage | SQLite / JSON / Pickle | Portable, no DB server needed |
-
-## Self-Evaluation
-
-See [self_evaluation.md](self_evaluation.md) — overall score: **4.6 / 5**
-
-## Decisions Explained
-
-**Why TF-IDF over sentence-transformers?**
-TF-IDF + Logistic Regression hits <5 MB and <5 ms — well within the 50 MB / 200 ms constraints with large headroom. A quantized MiniLM would improve semantic recall at the cost of a 22 MB download and ~50 ms inference — a valid upgrade path for v2.
-
-**Why lexicon-based drift scoring?**
-Fully offline, deterministic, and interpretable. Each score can be traced to specific words. A fine-tuned sentiment model would be more robust to sarcasm, but the lexicon approach is transparent for demo/review purposes.
-
-**Why local-first sync architecture?**
-Raw message content is sensitive. Syncing only aggregated, anonymised signals preserves privacy while still enabling cross-device continuity for persona state.
+*The design reasoning here is sound and the intent classifier's measured accuracy is 0.67. Both statements are in this README, because the second one is what makes the first one credible.*
